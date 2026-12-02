@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双隔离网 DHCP 中转演练</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">DHCP</span>
+    <div>
+      <h1>双隔离网 DHCP 中转演练</h1>
+      <p class="subtitle">两台隔离网共用一台 DHCP 服务端 · 只演示 DHCPDISCOVER / DHCPOFFER</p>
+    </div>
+  </div>
+  <div class="status">
+    <span id="conn" class="conn">连接中…</span>
+    <span id="stamp" class="stamp">—</span>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="panel controls">
+    <h2>发一笔请求</h2>
+    <form id="request-form" class="form">
+      <div class="row">
+        <label class="field">
+          <span>事务号 xid</span>
+          <input name="xid" type="text" placeholder="留空自动生成，如 305419896 或 0x12345678" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>客户端标识</span>
+          <input name="client_id" type="text" value="lab-client-01" autocomplete="off" maxlength="100">
+        </label>
+      </div>
+      <div class="row">
+        <label class="field">
+          <span>MAC 地址</span>
+          <input name="mac" type="text" value="02:00:00:00:00:01" autocomplete="off" maxlength="17">
+        </label>
+        <label class="field narrow">
+          <span>超时 (ms)</span>
+          <input name="timeout_ms" type="number" min="100" max="20000" step="100" value="1500">
+        </label>
+      </div>
+      <div class="field">
+        <span>发往哪些网（同一事务号、同一客户端标识）</span>
+        <div class="checks" id="net-checks"></div>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary" id="send">发送 DISCOVER</button>
+        <button type="button" id="both-btn" class="ghost">两网同号发送</button>
+        <span id="form-msg" class="form-msg"></span>
+      </div>
+    </form>
+
+    <div class="divider"></div>
+    <h2>应答延迟</h2>
+    <div id="delay-controls" class="delay-grid"></div>
+
+    <div class="divider"></div>
+    <div class="actions wide">
+      <button type="button" id="reset-btn" class="ghost danger">重置演练</button>
+      <span class="hint">重置会清空事务、事件、租约、路由与延迟。</span>
+    </div>
+  </section>
+
+  <section class="panel topo">
+    <h2>拓扑</h2>
+    <div id="topology" class="topology"></div>
+    <p class="hint">同号请求会分别从两网终端进入各自中转，应答只回到原网。切换上游只影响之后发出的 DISCOVER。</p>
+  </section>
+
+  <section class="panel routes">
+    <h2>路由状态</h2>
+    <table class="routes-table">
+      <thead>
+        <tr><th>网络</th><th>中转 giaddr</th><th>当前上游</th><th>切换</th></tr>
+      </thead>
+      <tbody id="routes-body"></tbody>
+    </table>
+    <div class="legend">
+      <span><i class="dot dot-ok"></i>已应答</span>
+      <span><i class="dot dot-pending"></i>进行中</span>
+      <span><i class="dot dot-timeout"></i>超时</span>
+      <span><i class="dot dot-late"></i>迟到丢弃</span>
+    </div>
+  </section>
+
+  <section class="panel transactions">
+    <div class="panel-head">
+      <h2>事务</h2>
+      <span id="txn-count" class="badge">0</span>
+    </div>
+    <div class="table-scroll">
+      <table class="txn-table">
+        <thead>
+          <tr>
+            <th>#</th><th>网络</th><th>xid / 客户端</th><th>发往</th>
+            <th>结果</th><th>迟丢</th><th>剩余</th>
+          </tr>
+        </thead>
+        <tbody id="txn-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel received">
+    <h2>各网收到的地址</h2>
+    <div id="received" class="received-grid"></div>
+  </section>
+
+  <section class="panel events">
+    <div class="panel-head">
+      <h2>事件流</h2>
+      <label class="toggle"><input type="checkbox" id="only-discard"> 只看丢弃</label>
+    </div>
+    <ol id="events" class="event-list"></ol>
+  </section>
+</main>
+
+<footer class="foot">
+  样例走本机 UDP 回环；中转、终端与服务端各自独立套接字，两网互不可见。仅演示 DISCOVER / OFFER。
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>

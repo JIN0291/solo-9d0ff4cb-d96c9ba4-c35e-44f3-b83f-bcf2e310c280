@@ -1,0 +1,22 @@
+services:
+  dhcp-lab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dhcp-relay-lab:latest
+    container_name: dhcp-relay-lab
+    environment:
+      DHCPLAB_CONFIG: /app/config/lab.json
+      DHCPLAB_HOST: 0.0.0.0
+      DHCPLAB_PORT: "8080"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config/lab.json:/app/config/lab.json:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped

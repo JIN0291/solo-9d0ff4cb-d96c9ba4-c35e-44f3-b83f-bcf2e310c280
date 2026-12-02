@@ -1,0 +1,81 @@
+{
+  "lab": {
+    "default_timeout_ms": 1500,
+    "max_timeout_ms": 20000,
+    "max_delay_ms": 10000,
+    "default_client_id": "lab-client-01",
+    "default_mac": "02:00:00:00:00:01"
+  },
+  "upstreams": [
+    {
+      "id": "A",
+      "label": "服务端 A",
+      "listen_host": "127.0.0.1",
+      "listen_port": 0,
+      "server_ip": "10.0.10.10",
+      "delay_ms": 400,
+      "scopes": {
+        "LAN1": {
+          "pool": "10.0.1.10-10.0.1.19",
+          "router": ["10.0.1.254"],
+          "dns": ["10.0.1.2"],
+          "lease_time": 600,
+          "renewal_time": 300
+        },
+        "LAN2": {
+          "pool": "10.0.2.20-10.0.2.29",
+          "router": ["10.0.2.254"],
+          "dns": ["10.0.2.2"],
+          "lease_time": 600,
+          "renewal_time": 300
+        }
+      }
+    },
+    {
+      "id": "B",
+      "label": "候选服务端 B",
+      "listen_host": "127.0.0.1",
+      "listen_port": 0,
+      "server_ip": "10.0.20.20",
+      "delay_ms": 400,
+      "scopes": {
+        "LAN1": {
+          "pool": "10.0.1.20-10.0.1.29",
+          "router": ["10.0.1.254"],
+          "dns": ["10.0.1.2"],
+          "lease_time": 600,
+          "renewal_time": 300
+        },
+        "LAN2": {
+          "pool": "10.0.2.30-10.0.2.39",
+          "router": ["10.0.2.254"],
+          "dns": ["10.0.2.2"],
+          "lease_time": 600,
+          "renewal_time": 300
+        }
+      }
+    }
+  ],
+  "networks": [
+    {
+      "id": "LAN1",
+      "label": "隔离网一",
+      "subnet": "10.0.1.0/24",
+      "relay_ip": "10.0.1.1",
+      "listen_host": "127.0.0.1",
+      "listen_port": 0,
+      "client_host": "127.0.0.1",
+      "upstream": "A"
+    },
+    {
+      "id": "LAN2",
+      "label": "隔离网二",
+      "subnet": "10.0.2.0/24",
+      "relay_ip": "10.0.2.1",
+      "listen_host": "127.0.0.1",
+      "listen_port": 0,
+      "client_host": "127.0.0.1",
+      "upstream": "B"
+    }
+  ]
+}
