@@ -23,16 +23,21 @@ import ipaddress
 import random
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import dhcp
+from . import dhcp, probe
 
 DEFAULT_TIMEOUT_MS = 1500
 MAX_TIMEOUT_MS = 20000
 MAX_DELAY_MS = 10000
+DEFAULT_PROBE_TIMEOUT_MS = 800
+MAX_PROBE_TIMEOUT_MS = 10000
+MAX_PROBE_DELAY_MS = 5000
 MAX_EVENTS = 1200
 MAX_TXNS = 400
+MAX_PROBES = 400
 
 
 class ConfigError(ValueError):
@@ -72,6 +77,50 @@ class ServerRuntime:
 
 
 @dataclass
+class EchoTargetRuntime:
+    """One loopback UDP echo sample (direct or remote) for a network."""
+
+    id: str
+    label: str
+    kind: str  # "direct" | "remote"
+    test_ip: str
+    host: str
+    port: int
+    initial_port: int
+    marker: str
+    delay_ms: int
+    initial_delay_ms: int
+    net_id: str
+    transport: asyncio.DatagramTransport | None = None
+    stats: dict[str, int] = field(
+        default_factory=lambda: {"received": 0, "replied": 0}
+    )
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.host}:{self.port}"
+
+
+@dataclass
+class GatewayRuntime:
+    """The per-network lab gateway: forwards only cross-subnet probe traffic."""
+
+    net_id: str
+    gateway_ip: str
+    host: str
+    port: int
+    initial_port: int
+    transport: asyncio.DatagramTransport | None = None
+    stats: dict[str, int] = field(
+        default_factory=lambda: {"forwarded": 0, "replied": 0, "rejected": 0}
+    )
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.host}:{self.port}"
+
+
+@dataclass
 class NetworkRuntime:
     id: str
     label: str
@@ -82,9 +131,15 @@ class NetworkRuntime:
     client_host: str
     upstream_id: str
     initial_upstream_id: str
+    gateway_ip: str = ""
     relay_transport: asyncio.DatagramTransport | None = None
     client_transport: asyncio.DatagramTransport | None = None
+    probe_transport: asyncio.DatagramTransport | None = None
+    gateway: GatewayRuntime | None = None
+    targets: dict[str, EchoTargetRuntime] = field(default_factory=dict)
     client_port: int = 0
+    probe_port: int = 0
+    initial_probe_port: int = 0
     stats: dict[str, int] = field(
         default_factory=lambda: {
             "submitted": 0,
@@ -92,6 +147,11 @@ class NetworkRuntime:
             "timed_out": 0,
             "late_dropped": 0,
             "wrong_subnet": 0,
+            "probes_submitted": 0,
+            "probes_succeeded": 0,
+            "probes_timeout": 0,
+            "probes_gw_unavailable": 0,
+            "probes_late_dropped": 0,
         }
     )
 
@@ -189,6 +249,13 @@ class Engine:
         self.default_timeout_ms = int(self.lab.get("default_timeout_ms", DEFAULT_TIMEOUT_MS))
         self.max_timeout_ms = int(self.lab.get("max_timeout_ms", MAX_TIMEOUT_MS))
         self.max_delay_ms = int(self.lab.get("max_delay_ms", MAX_DELAY_MS))
+        self.probe_default_timeout_ms = int(
+            self.lab.get("probe_default_timeout_ms", DEFAULT_PROBE_TIMEOUT_MS)
+        )
+        self.probe_max_timeout_ms = int(
+            self.lab.get("probe_max_timeout_ms", MAX_PROBE_TIMEOUT_MS)
+        )
+        self.probe_max_delay_ms = int(self.lab.get("probe_max_delay_ms", MAX_PROBE_DELAY_MS))
         self.default_client_id = str(self.lab.get("default_client_id", "lab-client-01"))
         self.default_mac = str(self.lab.get("default_mac", "02:00:00:00:00:01"))
         try:
@@ -198,6 +265,8 @@ class Engine:
 
         if not 1 <= self.default_timeout_ms <= self.max_timeout_ms:
             raise ConfigError("default_timeout_ms outside 1..max_timeout_ms")
+        if not 1 <= self.probe_default_timeout_ms <= self.probe_max_timeout_ms:
+            raise ConfigError("probe_default_timeout_ms outside 1..probe_max_timeout_ms")
 
         self.upstreams: dict[str, ServerRuntime] = {}
         self.networks: dict[str, NetworkRuntime] = {}
@@ -210,10 +279,20 @@ class Engine:
         self.txns: dict[str, dict[str, Any]] = {}
         self.pending: dict[tuple[str, tuple[int, bytes]], str] = {}
         self.by_key: dict[tuple[str, tuple[int, bytes]], str] = {}
+        self.probes: dict[str, dict[str, Any]] = {}
+        self.probe_by_id: dict[bytes, str] = {}
+        # probe_id -> probe id for attempts that already finished: lets a late
+        # echo reply be attributed to the original attempt instead of vanishing.
+        self.probe_history: dict[bytes, str] = {}
+        # echo socket port -> (network id, target id); gateway checks this map
+        # before forwarding any probe, and the terminal uses it on replies.
+        self.echo_by_port: dict[int, tuple[str, str]] = {}
+        self.gateway_by_port: dict[int, str] = {}
         self._timers: set[asyncio.TimerHandle] = set()
         self._seq = 0
         self._batch_no = 0
         self._txn_no = 0
+        self._probe_no = 0
         self.epoch = 0
 
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -281,7 +360,13 @@ class Engine:
             upstream_id = str(raw.get("upstream") or "")
             if upstream_id not in self.upstreams:
                 raise ConfigError(f"网络 {nid} 引用了不存在的上游 {upstream_id!r}")
-            self.networks[nid] = NetworkRuntime(
+            try:
+                gateway_ip = str(ipaddress.IPv4Address(str(raw.get("gateway_ip"))))
+            except ValueError as exc:
+                raise ConfigError(f"网络 {nid} 的 gateway_ip 无效") from exc
+            if ipaddress.IPv4Address(gateway_ip) not in net:
+                raise ConfigError(f"网络 {nid} 的 gateway_ip 不在 subnet 内")
+            runtime = NetworkRuntime(
                 id=nid,
                 label=str(raw.get("label") or nid),
                 subnet=str(net),
@@ -291,10 +376,24 @@ class Engine:
                 client_host=str(raw.get("client_host") or raw.get("listen_host") or "127.0.0.1"),
                 upstream_id=upstream_id,
                 initial_upstream_id=upstream_id,
+                gateway_ip=gateway_ip,
+                probe_port=int(raw.get("probe_port") or 0),
+                initial_probe_port=int(raw.get("probe_port") or 0),
             )
+            runtime.gateway = GatewayRuntime(
+                net_id=nid,
+                gateway_ip=gateway_ip,
+                host=runtime.relay_host,
+                port=int(raw.get("gateway_port") or 0),
+                initial_port=int(raw.get("gateway_port") or 0),
+            )
+            self._parse_targets(nid, runtime, raw.get("targets") or [])
+            self.networks[nid] = runtime
             if relay_ip in self.giaddr_to_net:
                 raise ConfigError(f"relay_ip 重复：{relay_ip}")
             self.giaddr_to_net[relay_ip] = nid
+
+        self._cross_validate_targets()
 
         # Cross-check scopes: every scope must belong to a known network and
         # the pool must fit inside that network's subnet.
@@ -338,6 +437,104 @@ class Engine:
             lease_time=lease_time,
             renewal_time=renewal_time,
         )
+
+    def _parse_targets(self, net_id: str, net: NetworkRuntime, raw_targets: Any) -> None:
+        if not isinstance(raw_targets, list) or not raw_targets:
+            raise ConfigError(f"网络 {net_id} 缺少 targets 回显样例配置")
+        cidr = ipaddress.ip_network(net.subnet)
+        seen_ids: set[str] = set()
+        for raw in raw_targets:
+            if not isinstance(raw, dict):
+                raise ConfigError(f"网络 {net_id} 的 target 必须是对象")
+            tid = str(raw.get("id") or "")
+            if not tid or tid in seen_ids:
+                raise ConfigError(f"网络 {net_id} 的 target id 缺失或重复：{tid!r}")
+            seen_ids.add(tid)
+            kind = str(raw.get("kind") or "")
+            if kind not in ("direct", "remote"):
+                raise ConfigError(f"网络 {net_id} 的 target {tid} kind 必须是 direct/remote")
+            try:
+                test_ip = str(ipaddress.IPv4Address(str(raw.get("test_ip"))))
+            except ValueError as exc:
+                raise ConfigError(f"网络 {net_id} 的 target {tid} test_ip 无效") from exc
+            in_subnet = ipaddress.IPv4Address(test_ip) in cidr
+            if kind == "direct" and not in_subnet:
+                raise ConfigError(
+                    f"网络 {net_id} 的直连样例 {tid} 测试地址 {test_ip} 不在 {net.subnet} 内"
+                )
+            if kind == "remote" and in_subnet:
+                raise ConfigError(
+                    f"网络 {net_id} 的远端样例 {tid} 测试地址 {test_ip} 与本网同子网，"
+                    "无法演示跨网转发"
+                )
+            marker = str(raw.get("marker") or "").strip()
+            if not marker:
+                raise ConfigError(f"网络 {net_id} 的 target {tid} 缺少 marker")
+            try:
+                marker.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ConfigError(f"网络 {net_id} 的 target {tid} marker 编码无效") from exc
+            delay = int(raw.get("delay_ms", 0))
+            if not 0 <= delay <= self.probe_max_delay_ms:
+                raise ConfigError(
+                    f"网络 {net_id} 的 target {tid} delay_ms 超出 0..{self.probe_max_delay_ms}"
+                )
+            port = int(raw.get("listen_port") or 0)
+            net.targets[tid] = EchoTargetRuntime(
+                id=tid,
+                label=str(raw.get("label") or tid),
+                kind=kind,
+                test_ip=test_ip,
+                host=net.relay_host,
+                port=port,
+                initial_port=port,
+                marker=marker,
+                delay_ms=delay,
+                initial_delay_ms=delay,
+                net_id=net_id,
+            )
+        for required in ("direct", "remote"):
+            if required not in net.targets:
+                raise ConfigError(f"网络 {net_id} 必须同时提供 direct 与 remote 两个回显样例")
+
+    def _cross_validate_targets(self) -> None:
+        # Every long-lived lab socket gets an explicit port so the kernel never
+        # auto-binds an unconnected socket onto another role's listening port
+        # (a loopback UDP source-port collision would silently swallow replies).
+        claimed: dict[int, str] = {}
+
+        def claim(port: int, owner: str) -> None:
+            if not port:
+                return  # 0 = ephemeral; only the DHCP transaction terminal may
+            if port in claimed:
+                raise ConfigError(
+                    f"监听端口 {port} 同时被 {claimed[port]} 与 {owner} 使用，必须唯一"
+                )
+            claimed[port] = owner
+
+        for server in self.upstreams.values():
+            claim(server.port, f"上游 {server.id}")
+        for net in self.networks.values():
+            claim(net.relay_port, f"{net.label} 中转")
+            claim(net.probe_port, f"{net.label} 探测终端")
+            assert net.gateway is not None
+            claim(net.gateway.port, f"{net.label} 网关")
+            for target in net.targets.values():
+                claim(target.port, f"{net.label} {target.id} 回显样例")
+
+        # Remote samples on different networks must share one test IP so the
+        # demonstration "both nets probe the same remote IP" is real.
+        remote_ips = {
+            net.targets["remote"].test_ip for net in self.networks.values()
+        }
+        if len(remote_ips) > 1:
+            raise ConfigError(f"各网远端样例必须使用同一个测试 IP，当前为：{sorted(remote_ips)}")
+        # Markers identify which network's sample answered; they must be unique.
+        all_markers = [
+            t.marker for net in self.networks.values() for t in net.targets.values()
+        ]
+        if len(set(all_markers)) != len(all_markers):
+            raise ConfigError("各回显样例的 marker 必须全局唯一")
 
     # ------------------------------------------------------------- lifecycle
     def start(self, wait_seconds: float = 10.0) -> None:
@@ -398,12 +595,43 @@ class Engine:
             net.client_transport = transport  # type: ignore[assignment]
             net.client_port = transport.get_extra_info("sockname")[1]
 
+        # Reachability-probe sockets: one probe terminal per network, one lab
+        # gateway per network (cross-subnet only), and one echo sample per
+        # (network, target). All are independent loopback UDP sockets.
+        for net in self.networks.values():
+            assert net.gateway is not None
+            transport, _ = await self.loop.create_datagram_endpoint(  # type: ignore[union-attr]
+                lambda n=net: GatewayProtocol(self, n),
+                local_addr=(net.gateway.host, net.gateway.port),
+            )
+            net.gateway.transport = transport  # type: ignore[assignment]
+            net.gateway.port = transport.get_extra_info("sockname")[1]
+            self.gateway_by_port[net.gateway.port] = net.id
+
+            transport, _ = await self.loop.create_datagram_endpoint(  # type: ignore[union-attr]
+                lambda n=net: ProbeClientProtocol(self, n),
+                local_addr=(net.client_host, net.probe_port),
+            )
+            net.probe_transport = transport  # type: ignore[assignment]
+            net.probe_port = transport.get_extra_info("sockname")[1]
+
+            for target in net.targets.values():
+                transport, _ = await self.loop.create_datagram_endpoint(  # type: ignore[union-attr]
+                    lambda n=net, t=target: EchoProtocol(self, n, t),
+                    local_addr=(target.host, target.port),
+                )
+                target.transport = transport  # type: ignore[assignment]
+                target.port = transport.get_extra_info("sockname")[1]
+                self.echo_by_port[target.port] = (net.id, target.id)
+
         self._emit(
             "ready",
             "info",
             "演练引擎已启动："
             + "；".join(
-                f"{n.label} 中转 {n.relay_endpoint}，终端 {n.client_endpoint}"
+                f"{n.label} 中转 {n.relay_endpoint}，终端 {n.client_endpoint}，"
+                f"探测网关 {n.gateway.gateway_ip}（{n.gateway.endpoint}），"
+                f"探测终端 {n.client_host}:{n.probe_port}"
                 for n in self.networks.values()
             ),
         )
@@ -413,11 +641,18 @@ class Engine:
             handle.cancel()
         self._timers.clear()
         for net in self.networks.values():
-            for attr in ("relay_transport", "client_transport"):
+            for attr in ("relay_transport", "client_transport", "probe_transport"):
                 transport = getattr(net, attr)
                 if transport is not None:
                     transport.close()
                     setattr(net, attr, None)
+            if net.gateway is not None and net.gateway.transport is not None:
+                net.gateway.transport.close()
+                net.gateway.transport = None
+            for target in net.targets.values():
+                if target.transport is not None:
+                    target.transport.close()
+                    target.transport = None
         for server in self.upstreams.values():
             if server.transport is not None:
                 server.transport.close()
@@ -452,6 +687,15 @@ class Engine:
     def set_delay(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._call(self._set_delay(payload))
 
+    def submit_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._call(self._submit_probe(payload))
+
+    def retry_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._call(self._retry_probe(payload))
+
+    def set_probe_delay(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._call(self._set_probe_delay(payload))
+
     def reset(self) -> dict[str, Any]:
         return self._call(self._reset())
 
@@ -465,6 +709,7 @@ class Engine:
         network: NetworkRuntime | None = None,
         txn: dict[str, Any] | None = None,
         upstream: ServerRuntime | None = None,
+        prb: dict[str, Any] | None = None,
     ) -> None:
         self._seq += 1
         event = {
@@ -474,12 +719,13 @@ class Engine:
             "kind": kind,
             "level": level,
             "message": message,
-            "network": network.id if network else (txn.get("network") if txn else None),
+            "network": network.id if network else (txn.get("network") if txn else (prb.get("network") if prb else None)),
             "network_label": network.label
             if network
-            else (txn.get("network_label") if txn else None),
-            "txn": txn.get("id") if txn else None,
+            else (txn.get("network_label") if txn else (prb.get("network_label") if prb else None)),
+            "txn": txn.get("id") if txn else (prb.get("txn_id") if prb else None),
             "batch": txn.get("batch") if txn else None,
+            "probe": prb.get("id") if prb else None,
             "upstream": upstream.id if upstream else (txn.get("upstream_id") if txn else None),
         }
         self.events.append(event)
@@ -886,8 +1132,15 @@ class Engine:
             subnet_ok = ipaddress.IPv4Address(yiaddr) in ipaddress.ip_network(net.subnet)
         except ValueError:
             subnet_ok = False
+        mask_raw = msg.options.get(dhcp.OPT_SUBNET_MASK)
+        subnet_mask = (
+            str(ipaddress.IPv4Address(mask_raw))
+            if mask_raw and len(mask_raw) == 4
+            else net.subnet_mask
+        )
         offer = {
             "yiaddr": yiaddr,
+            "subnet_mask": subnet_mask,
             "server_id": msg.option_ip(dhcp.OPT_SERVER_IDENTIFIER),
             "upstream_id": upstream.id,
             "upstream_label": upstream.label,
@@ -989,6 +1242,574 @@ class Engine:
         if txn:
             txn["late_discards"] += 1
 
+    # ------------------------------------------------------------- probes
+    def _find_offered_txn(self, net: NetworkRuntime, txn_id: str) -> dict[str, Any]:
+        txn = self.txns.get(txn_id)
+        if txn is None:
+            raise ValueError(f"未找到事务 {txn_id!r}")
+        if txn["network"] != net.id:
+            raise ValueError(f"事务 {txn_id} 不属于 {net.label}")
+        if not txn.get("offer"):
+            raise ValueError(f"事务 {txn_id} 尚未收到 OFFER，不能用于探测")
+        return txn
+
+    @staticmethod
+    def _target_in_subnet(ip: str, yiaddr: str, mask: str) -> bool:
+        """Same L2 reachability test the terminal performs with OFFER fields."""
+        net = ipaddress.IPv4Network(f"{yiaddr}/{mask}", strict=False)
+        return ipaddress.IPv4Address(ip) in net
+
+    async def _submit_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        net = self.networks.get(str(payload.get("network") or ""))
+        if net is None:
+            raise ValueError(f"未知网络：{payload.get('network')!r}")
+        txn = self._find_offered_txn(net, str(payload.get("txn") or ""))
+        target = net.targets.get(str(payload.get("target") or ""))
+        if target is None:
+            raise ValueError(f"未知测试目标：{payload.get('target')!r}")
+        timeout_ms = int(payload.get("timeout_ms") or self.probe_default_timeout_ms)
+        if not 100 <= timeout_ms <= self.probe_max_timeout_ms:
+            raise ValueError(f"探测超时必须为 100..{self.probe_max_timeout_ms} 毫秒")
+        offer = txn["offer"]
+        return self._start_probe(net, txn, target, timeout_ms, retry_of=None)
+
+    def _start_probe(
+        self,
+        net: NetworkRuntime,
+        txn: dict[str, Any],
+        target: EchoTargetRuntime,
+        timeout_ms: int,
+        *,
+        retry_of: str | None,
+    ) -> dict[str, Any]:
+        offer = txn["offer"]
+        yiaddr = offer["yiaddr"]
+        mask = offer["subnet_mask"]
+        scope = self._target_in_subnet(target.test_ip, yiaddr, mask)
+        created = _now_ms()
+        self._probe_no += 1
+        probe_id = uuid.uuid4().bytes
+        probe_id_hex = probe_id.hex()
+        prb_id = f"P{self._probe_no}"
+        prb: dict[str, Any] = {
+            "id": prb_id,
+            "probe_id_hex": probe_id_hex,
+            "network": net.id,
+            "network_label": net.label,
+            "txn_id": txn["id"],
+            "offer_ip": yiaddr,
+            "subnet_mask": mask,
+            "offer_gateway": offer["router"][0] if offer["router"] else None,
+            "lab_gateway": net.gateway_ip,
+            "target_id": target.id,
+            "target_label": target.label,
+            "target_kind": target.kind,
+            "target_ip": target.test_ip,
+            "scope": "direct" if scope else "cross",
+            "state": "pending",
+            "result": None,
+            "gateway_reason": None,
+            "created_ms": created,
+            "deadline_ms": created + timeout_ms,
+            "timeout_ms": timeout_ms,
+            "completed_ms": None,
+            "latency_ms": None,
+            "reply_marker": None,
+            "path": [],
+            "retry_of": retry_of,
+            "retry_children": [],
+            "late_discards": 0,
+            "client_addr": (net.client_host, net.probe_port),
+            "_timeout_handle": None,
+        }
+
+        if not scope:
+            offered_gw = offer["router"][0] if offer["router"] else None
+            if offered_gw is None:
+                prb["gateway_reason"] = "OFFER 未下发网关（router 选项为空）"
+            elif offered_gw != net.gateway_ip:
+                prb["gateway_reason"] = (
+                    f"OFFER 下发网关 {offered_gw} 与本网演练网关 {net.gateway_ip} 不一致，"
+                    "本网关拒绝代转"
+                )
+            if prb["gateway_reason"]:
+                # No packet leaves the terminal: the gateway is not usable for
+                # this cross-subnet probe, so this is a terminal decision, not
+                # an echo timeout and not a drop at the gateway socket.
+                prb["state"] = "gateway_unavailable"
+                prb["result"] = "gateway_unavailable"
+                prb["completed_ms"] = _now_ms()
+                prb["latency_ms"] = prb["completed_ms"] - created
+                prb["path"].append(
+                    {"hop": "terminal", "label": f"终端 {yiaddr}/{mask}", "at_ms": _now_ms()}
+                )
+                prb["path"].append(
+                    {
+                        "hop": "gw_blocked",
+                        "label": f"终端不发报文：{prb['gateway_reason']}",
+                        "at_ms": _now_ms(),
+                    }
+                )
+                self.probes[prb_id] = prb
+                net.stats["probes_gw_unavailable"] += 1
+                self._emit(
+                    "probe_gw_block",
+                    "warn",
+                    f"{net.label} 探测 {target.test_ip}（{target.label}）判定为跨网，"
+                    f"但{prb['gateway_reason']}，探测结束：网关不可用",
+                    network=net,
+                    prb=prb,
+                )
+                self._prune_probes()
+                return {"probe": prb_id, "state": prb["state"], "retry_of": retry_of}
+
+        timeout_handle = self._schedule(
+            timeout_ms, self._on_probe_timeout, prb_id, self.epoch
+        )
+        prb["_timeout_handle"] = timeout_handle
+        self.probes[prb_id] = prb
+        self.probe_by_id[probe_id] = prb_id
+        net.stats["probes_submitted"] += 1
+        prb["path"].append(
+            {"hop": "terminal", "label": f"终端 {yiaddr}/{mask}", "at_ms": _now_ms()}
+        )
+
+        datagram = probe.encode_request(probe_id, target.test_ip)
+        assert net.probe_transport is not None
+        if scope:
+            assert target.transport is not None
+            net.probe_transport.sendto(datagram, (target.host, target.port))
+            prb["path"].append(
+                {
+                    "hop": "send_direct",
+                    "label": f"同子网直连 → 回显样例 {target.test_ip}（{target.endpoint}）",
+                    "at_ms": _now_ms(),
+                }
+            )
+            self._emit(
+                "probe_send",
+                "info",
+                f"{net.label} 用 OFFER 地址 {yiaddr}/{mask} 判定 {target.test_ip} 为同子网，"
+                f"直连发往 {target.label}",
+                network=net,
+                prb=prb,
+            )
+        else:
+            assert net.gateway is not None and net.gateway.transport is not None
+            net.probe_transport.sendto(datagram, (net.gateway.host, net.gateway.port))
+            prb["path"].append(
+                {
+                    "hop": "send_gateway",
+                    "label": f"跨网 → 演练网关 {net.gateway_ip}（{net.gateway.endpoint}）",
+                    "at_ms": _now_ms(),
+                }
+            )
+            self._emit(
+                "probe_send",
+                "info",
+                f"{net.label} 用 OFFER 地址 {yiaddr}/{mask} 判定 {target.test_ip} 为跨网，"
+                f"交由 OFFER 网关 {offer['router'][0]}（=本网演练网关 {net.gateway_ip}）转发",
+                network=net,
+                prb=prb,
+            )
+        self._prune_probes()
+        return {"probe": prb_id, "state": prb["state"], "retry_of": retry_of}
+
+    def _prune_probes(self) -> None:
+        if len(self.probes) <= MAX_PROBES:
+            return
+        for prb_id, prb in list(self.probes.items()):
+            if prb["state"] == "pending":
+                continue
+            old_id = bytes.fromhex(prb["probe_id_hex"])
+            self.probes.pop(prb_id, None)
+            self.probe_by_id.pop(old_id, None)
+            self.probe_history.pop(old_id, None)
+            if len(self.probes) <= MAX_PROBES:
+                break
+
+    # ---- gateway data path
+    def on_gateway_datagram(
+        self, net: NetworkRuntime, data: bytes, dgram: probe.ProbeDatagram, addr: tuple
+    ) -> None:
+        assert net.gateway is not None
+        prb_id = self.probe_by_id.get(dgram.probe_id)
+        prb = self.probes.get(prb_id) if prb_id else None
+        if prb is None or prb["state"] != "pending" or prb["network"] != net.id:
+            stale_id = self.probe_history.get(dgram.probe_id)
+            stale = self.probes.get(stale_id) if stale_id else None
+            if stale is not None and stale["network"] == net.id:
+                self._probe_late_drop(net, stale, "网关收到已结束探测的迟到请求副本", where="网关")
+            else:
+                net.gateway.stats["rejected"] += 1
+                self._emit(
+                    "gw_drop",
+                    "warn",
+                    f"{net.label} 网关收到无在途探测匹配的报文（probe {dgram.probe_id.hex()[:8]}…），已丢弃",
+                    network=net,
+                )
+            return
+        if (addr[0], addr[1]) != (net.client_host, net.probe_port):
+            net.gateway.stats["rejected"] += 1
+            self._emit(
+                "gw_drop",
+                "warn",
+                f"{net.label} 网关收到非本网探测终端 {addr[0]}:{addr[1]} 的报文，已丢弃",
+                network=net,
+                prb=prb,
+            )
+            return
+        if dgram.ptype != probe.ECHO_REQUEST:
+            net.gateway.stats["rejected"] += 1
+            self._emit("gw_drop", "warn", f"{net.label} 网关只转发探测请求，已丢弃", network=net, prb=prb)
+            return
+        # The gateway only forwards cross-subnet traffic; a direct target would
+        # never be routed here in a real L2 segment.
+        if self._target_in_subnet(dgram.target_ip, prb["offer_ip"], prb["subnet_mask"]):
+            net.gateway.stats["rejected"] += 1
+            self._emit(
+                "gw_drop",
+                "warn",
+                f"{net.label} 网关拒绝转发同子网目标 {dgram.target_ip}（应二层直连）",
+                network=net,
+                prb=prb,
+            )
+            return
+        target = next(
+            (t for t in net.targets.values() if t.test_ip == dgram.target_ip), None
+        )
+        if target is None or target.kind != "remote" or target.transport is None:
+            net.gateway.stats["rejected"] += 1
+            self._emit(
+                "gw_drop",
+                "warn",
+                f"{net.label} 网关没有目标 {dgram.target_ip} 的跨网路由，未转发",
+                network=net,
+                prb=prb,
+            )
+            return
+        prb["path"].append(
+            {
+                "hop": "gateway_fwd",
+                "label": f"网关查路由 → 远端回显 {target.test_ip}（{target.endpoint}）",
+                "at_ms": _now_ms(),
+            }
+        )
+        net.gateway.stats["forwarded"] += 1
+        # Forward out of the GATEWAY's own socket: the echo sample must see the
+        # gateway as the source so its reply routes back through the gateway.
+        assert net.gateway.transport is not None
+        net.gateway.transport.sendto(data, (target.host, target.port))
+        self._emit(
+            "gw_fwd",
+            "info",
+            f"{net.label} 网关将探测 {dgram.target_ip} 转发给 {target.label}",
+            network=net,
+            prb=prb,
+        )
+
+    def on_gateway_reply(
+        self, net: NetworkRuntime, data: bytes, dgram: probe.ProbeDatagram, addr: tuple
+    ) -> None:
+        assert net.gateway is not None
+        owner = self.echo_by_port.get(int(addr[1]))
+        prb_id = self.probe_by_id.get(dgram.probe_id)
+        if prb_id is None:
+            # A finished attempt's probe id: attribute the stale reply to it.
+            stale_id = self.probe_history.get(dgram.probe_id)
+            stale = self.probes.get(stale_id) if stale_id else None
+            if stale is not None and stale["network"] == net.id:
+                self._probe_late_drop(
+                    net, stale, "原探测已结束，网关侧迟到回显不予转发", where="网关"
+                )
+            else:
+                net.gateway.stats["rejected"] += 1
+                self._emit(
+                    "gw_drop",
+                    "warn",
+                    f"{net.label} 网关收到无法识别的回显应答（probe {dgram.probe_id.hex()[:8]}…），已丢弃",
+                    network=net,
+                )
+            return
+        prb = self.probes.get(prb_id)
+        if prb is None:
+            net.gateway.stats["rejected"] += 1
+            return
+        if prb["state"] != "pending":
+            self._probe_late_drop(net, prb, f"探测已{prb['state']}，网关侧迟到应答", where="网关")
+            return
+        if owner is None or owner[0] != net.id:
+            net.gateway.stats["rejected"] += 1
+            self._emit(
+                "gw_drop",
+                "warn",
+                f"{net.label} 网关收到非本网回显端口 {addr[0]}:{addr[1]} 的应答，已丢弃",
+                network=net,
+                prb=prb,
+            )
+            return
+        prb["path"].append(
+            {"hop": "gateway_recv", "label": f"网关收到回显（标记 {dgram.marker}）", "at_ms": _now_ms()}
+        )
+        net.gateway.stats["replied"] += 1
+        assert net.gateway.transport is not None
+        net.gateway.transport.sendto(data, prb["client_addr"])
+        prb["path"].append(
+            {"hop": "gateway_back", "label": "网关回送本网探测终端", "at_ms": _now_ms()}
+        )
+
+    # ---- echo sample data path
+    def on_echo_datagram(
+        self,
+        net: NetworkRuntime,
+        target: EchoTargetRuntime,
+        dgram: probe.ProbeDatagram,
+        addr: tuple,
+    ) -> None:
+        target.stats["received"] += 1
+        if dgram.ptype != probe.ECHO_REQUEST:
+            return
+        if dgram.target_ip != target.test_ip:
+            self._emit(
+                "echo_drop",
+                "warn",
+                f"{net.label} {target.label} 收到目标地址不符的探测（{dgram.target_ip}），未应答",
+                network=net,
+            )
+            return
+        self._emit(
+            "echo_recv",
+            "info",
+            f"{net.label} {target.label}（{target.test_ip}）收到探测，{target.delay_ms}ms 后回显，"
+            f"回包标记 {target.marker}",
+            network=net,
+        )
+        self._schedule(
+            target.delay_ms,
+            self._on_echo_reply,
+            net,
+            target,
+            dgram.probe_id,
+            tuple(addr),
+            self.epoch,
+        )
+
+    def _on_echo_reply(
+        self,
+        net: NetworkRuntime,
+        target: EchoTargetRuntime,
+        probe_id: bytes,
+        client_addr: tuple,
+        epoch: int,
+    ) -> None:
+        if epoch != self.epoch or target.transport is None:
+            return
+        reply = probe.encode_reply(
+            probe_id, target.test_ip, target.marker, net.id
+        )
+        target.transport.sendto(reply, client_addr)
+        target.stats["replied"] += 1
+        prb_id = self.probe_by_id.get(probe_id)
+        prb = self.probes.get(prb_id) if prb_id else None
+        self._emit(
+            "echo_reply",
+            "info",
+            f"{net.label} {target.label} 回显已发出（标记 {target.marker}）→ {client_addr[0]}:{client_addr[1]}",
+            network=net,
+            prb=prb,
+        )
+
+    # ---- probe terminal data path
+    def on_probe_client_datagram(
+        self, net: NetworkRuntime, dgram: probe.ProbeDatagram, addr: tuple
+    ) -> None:
+        prb_id = self.probe_by_id.get(dgram.probe_id)
+        if prb_id is None:
+            stale_id = self.probe_history.get(dgram.probe_id)
+            stale = self.probes.get(stale_id) if stale_id else None
+            if stale is not None and stale["network"] == net.id:
+                self._probe_late_drop(
+                    net, stale, "该探测号对应的探测已结束，迟到回显不能算作本次成功", where="终端"
+                )
+            else:
+                self._emit(
+                    "probe_late",
+                    "discard",
+                    f"{net.label} 探测终端收到无法识别的回显（probe {dgram.probe_id.hex()[:8]}…），丢弃",
+                    network=net,
+                )
+            return
+        prb = self.probes[prb_id]
+        if prb["network"] != net.id:
+            self._emit(
+                "probe_late",
+                "discard",
+                f"{net.label} 探测终端收到外网名探测的回显，丢弃",
+                network=net,
+                prb=prb,
+            )
+            return
+        if prb["state"] != "pending":
+            self._probe_late_drop(
+                net, prb, f"探测已{prb['state']}，迟到回显不能算作本次结果", where="终端"
+            )
+            return
+        target = net.targets.get(prb["target_id"])
+        if target is None:
+            self._emit(
+                "probe_late",
+                "discard",
+                f"{net.label} 探测终端找不到目标 {prb['target_id']}，丢弃回显",
+                network=net,
+                prb=prb,
+            )
+            return
+        # Direct replies come straight from the echo sample; cross-subnet
+        # replies are relayed back by this network's gateway socket.
+        assert net.gateway is not None
+        expected_ports = {target.port}
+        if prb["scope"] == "cross":
+            expected_ports.add(net.gateway.port)
+        if int(addr[1]) not in expected_ports or addr[0] != net.client_host:
+            self._emit(
+                "probe_late",
+                "discard",
+                f"{net.label} 探测终端收到来源 {addr[0]}:{addr[1]} 的异常回显"
+                f"（期望 {target.label} 或本网网关端口），丢弃",
+                network=net,
+                prb=prb,
+            )
+            return
+        if dgram.marker != target.marker or dgram.target_ip != target.test_ip:
+            self._emit(
+                "probe_late",
+                "discard",
+                f"{net.label} 回显标记/目标不符（收到 {dgram.marker} / {dgram.target_ip}），丢弃",
+                network=net,
+                prb=prb,
+            )
+            return
+        received = _now_ms()
+        prb["state"] = "success"
+        prb["result"] = "success"
+        prb["completed_ms"] = received
+        prb["latency_ms"] = received - prb["created_ms"]
+        prb["reply_marker"] = dgram.marker
+        prb["path"].append(
+            {
+                "hop": "terminal_recv",
+                "label": f"终端收到回显，标记 {dgram.marker}，确认来自本网 {target.label}",
+                "at_ms": received,
+            }
+        )
+        self.probe_by_id.pop(dgram.probe_id, None)
+        self.probe_history[dgram.probe_id] = prb_id
+        self._cancel(prb.get("_timeout_handle"))
+        net.stats["probes_succeeded"] += 1
+        self._emit(
+            "probe_ok",
+            "ok",
+            f"{net.label} 探测 {target.test_ip} 成功：走【{prb['scope'] == 'direct' and '直连' or '网关转发'}】路径，"
+            f"回包标记 {dgram.marker}，耗时 {prb['latency_ms']}ms",
+            network=net,
+            prb=prb,
+        )
+
+    def _probe_late_drop(
+        self, net: NetworkRuntime, prb: dict[str, Any], reason: str, *, where: str
+    ) -> None:
+        net.stats["probes_late_dropped"] += 1
+        prb["late_discards"] += 1
+        self._emit(
+            "probe_late",
+            "discard",
+            f"{net.label} 丢弃探测 {prb['id']} 的迟到回显：{reason}（{where}侧）",
+            network=net,
+            prb=prb,
+        )
+
+    def _on_probe_timeout(self, prb_id: str, epoch: int) -> None:
+        if epoch != self.epoch:
+            return
+        prb = self.probes.get(prb_id)
+        if not prb or prb["state"] != "pending":
+            return
+        net = self.networks[prb["network"]]
+        prb["state"] = "timeout"
+        prb["result"] = "timeout"
+        prb["completed_ms"] = _now_ms()
+        prb["latency_ms"] = prb["completed_ms"] - prb["created_ms"]
+        old_id = bytes.fromhex(prb["probe_id_hex"])
+        self.probe_by_id.pop(old_id, None)
+        self.probe_history[old_id] = prb_id
+        net.stats["probes_timeout"] += 1
+        prb["path"].append(
+            {"hop": "timeout", "label": f"等待 {prb['timeout_ms']}ms 未收到回显，回显超时", "at_ms": prb["completed_ms"]}
+        )
+        self._emit(
+            "probe_timeout",
+            "warn",
+            f"{net.label} 探测 {prb['target_ip']}（{prb['target_label']}）回显超时；"
+            "可立即重试，上一笔迟到回显将按新探测号丢弃",
+            network=net,
+            prb=prb,
+        )
+
+    async def _retry_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        original_id = str(payload.get("probe") or "")
+        original = self.probes.get(original_id)
+        if original is None:
+            raise ValueError(f"未找到探测 {original_id!r}")
+        if original["state"] != "timeout":
+            raise ValueError("只有回显超时的探测可以重试")
+        net = self.networks[original["network"]]
+        txn = self._find_offered_txn(net, original["txn_id"])
+        target = net.targets[original["target_id"]]
+        timeout_ms = int(payload.get("timeout_ms") or original["timeout_ms"])
+        if not 100 <= timeout_ms <= self.probe_max_timeout_ms:
+            raise ValueError(f"探测超时必须为 100..{self.probe_max_timeout_ms} 毫秒")
+        result = self._start_probe(net, txn, target, timeout_ms, retry_of=original_id)
+        new_id = result["probe"]
+        original["retry_children"].append(new_id)
+        self._emit(
+            "probe_retry",
+            "info",
+            f"{net.label} 立即重试探测 {original_id} → 新探测 {new_id}（全新探测号，"
+            "上一笔迟到回显不会计入本次）",
+            network=net,
+            prb=self.probes[new_id],
+        )
+        return result
+
+    async def _set_probe_delay(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        net = self.networks.get(str(payload.get("network") or ""))
+        if net is None:
+            raise ValueError(f"未知网络：{payload.get('network')!r}")
+        target = net.targets.get(str(payload.get("target") or ""))
+        if target is None:
+            raise ValueError(f"未知测试目标：{payload.get('target')!r}")
+        try:
+            delay = int(payload.get("delay_ms"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("delay_ms 必须是整数") from exc
+        if not 0 <= delay <= self.probe_max_delay_ms:
+            raise ValueError(f"delay_ms 必须在 0..{self.probe_max_delay_ms}")
+        old = target.delay_ms
+        target.delay_ms = delay
+        self._emit(
+            "probe_delay",
+            "info",
+            f"{net.label} {target.label} 回显延迟调整：{old}ms → {delay}ms（只影响之后到达的探测）",
+            network=net,
+        )
+        return {"network": net.id, "target": target.id, "delay_ms": delay}
+
     # --------------------------------------------------------------- actions
     async def _switch(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -1058,20 +1879,35 @@ class Engine:
         self.pending.clear()
         self.by_key.clear()
         self.events.clear()
+        self.probes.clear()
+        self.probe_by_id.clear()
+        self.probe_history.clear()
         self._seq = 0
         self._batch_no = 0
         self._txn_no = 0
+        self._probe_no = 0
         for net in self.networks.values():
             net.upstream_id = net.initial_upstream_id
             for key in net.stats:
                 net.stats[key] = 0
+            if net.gateway is not None:
+                for key in net.gateway.stats:
+                    net.gateway.stats[key] = 0
+            for target in net.targets.values():
+                target.delay_ms = target.initial_delay_ms
+                target.port = target.initial_port
+                for key in target.stats:
+                    target.stats[key] = 0
+            net.probe_port = net.initial_probe_port
+            assert net.gateway is not None
+            net.gateway.port = net.gateway.initial_port
         for server in self.upstreams.values():
             server.lease_ips.clear()
             server.cursor = 0
             server.delay_ms = server.initial_delay_ms
             for key in server.stats:
                 server.stats[key] = 0
-        self._emit("reset", "info", "演练状态已重置：事务、事件、租约、路由与延迟均恢复初始值")
+        self._emit("reset", "info", "演练状态已重置：事务、探测、事件、租约、路由与延迟均恢复初始值")
         return {"ok": True}
 
     # -------------------------------------------------------------- snapshot
@@ -1120,6 +1956,8 @@ class Engine:
                 {
                     "txn": txn["id"],
                     "address": txn["offer"]["yiaddr"],
+                    "subnet_mask": txn["offer"]["subnet_mask"],
+                    "router": txn["offer"]["router"],
                     "server": txn["offer"]["upstream_label"],
                     "upstream_id": txn["offer"]["upstream_id"],
                     "at_ms": txn["offered_ms"],
@@ -1128,6 +1966,21 @@ class Engine:
                 for txn in self.txns.values()
                 if txn["network"] == net.id and txn["offer"]
             ][-20:][::-1]
+            targets_out = [
+                {
+                    "id": t.id,
+                    "label": t.label,
+                    "kind": t.kind,
+                    "test_ip": t.test_ip,
+                    "endpoint": t.endpoint,
+                    "marker": t.marker,
+                    "delay_ms": t.delay_ms,
+                    "initial_delay_ms": t.initial_delay_ms,
+                    "stats": dict(t.stats),
+                }
+                for t in net.targets.values()
+            ]
+            assert net.gateway is not None
             nets_out.append(
                 {
                     "id": net.id,
@@ -1137,6 +1990,11 @@ class Engine:
                     "relay_ip": net.relay_ip,
                     "relay_endpoint": net.relay_endpoint,
                     "client_endpoint": net.client_endpoint,
+                    "probe_endpoint": f"{net.client_host}:{net.probe_port}",
+                    "gateway_ip": net.gateway.gateway_ip,
+                    "gateway_endpoint": net.gateway.endpoint,
+                    "gateway_stats": dict(net.gateway.stats),
+                    "targets": targets_out,
                     "upstream_id": net.upstream_id,
                     "upstream_label": self.upstreams[net.upstream_id].label,
                     "initial_upstream_id": net.initial_upstream_id,
@@ -1161,11 +2019,45 @@ class Engine:
             )
 
         events_out = list(reversed(self.events[-200:]))
+
+        probes_out = []
+        for prb in list(self.probes.values())[-120:][::-1]:
+            probes_out.append(
+                {
+                    "id": prb["id"],
+                    "network": prb["network"],
+                    "network_label": prb["network_label"],
+                    "txn_id": prb["txn_id"],
+                    "offer_ip": prb["offer_ip"],
+                    "subnet_mask": prb["subnet_mask"],
+                    "offer_gateway": prb["offer_gateway"],
+                    "lab_gateway": prb["lab_gateway"],
+                    "target_id": prb["target_id"],
+                    "target_label": prb["target_label"],
+                    "target_kind": prb["target_kind"],
+                    "target_ip": prb["target_ip"],
+                    "scope": prb["scope"],
+                    "state": prb["state"],
+                    "gateway_reason": prb["gateway_reason"],
+                    "timeout_ms": prb["timeout_ms"],
+                    "remaining_ms": max(0, prb["deadline_ms"] - now)
+                    if prb["state"] == "pending"
+                    else 0,
+                    "latency_ms": prb["latency_ms"],
+                    "reply_marker": prb["reply_marker"],
+                    "path": prb["path"],
+                    "retry_of": prb["retry_of"],
+                    "retry_children": list(prb["retry_children"]),
+                    "late_discards": prb["late_discards"],
+                }
+            )
+
         return {
             "now_ms": now,
             "networks": nets_out,
             "upstreams": servers_out,
             "transactions": txns_out,
+            "probes": probes_out,
             "events": events_out,
             "defaults": {
                 "timeout_ms": self.default_timeout_ms,
@@ -1173,8 +2065,12 @@ class Engine:
                 "mac": self.default_mac,
                 "max_delay_ms": self.max_delay_ms,
                 "max_timeout_ms": self.max_timeout_ms,
+                "probe_timeout_ms": self.probe_default_timeout_ms,
+                "probe_max_timeout_ms": self.probe_max_timeout_ms,
+                "probe_max_delay_ms": self.probe_max_delay_ms,
             },
             "pending": len(self.pending),
+            "probes_pending": sum(1 for p in self.probes.values() if p["state"] == "pending"),
             "epoch": self.epoch,
         }
 
@@ -1237,3 +2133,70 @@ class ClientProtocol(asyncio.DatagramProtocol):
             )
             return
         self.engine.on_client_offer(self.net, msg, addr)
+
+
+class GatewayProtocol(asyncio.DatagramProtocol):
+    """Lab gateway: cross-subnet probe requests out, echo replies back."""
+
+    def __init__(self, engine: Engine, net: NetworkRuntime):
+        self.engine = engine
+        self.net = net
+
+    def datagram_received(self, data: bytes, addr: tuple) -> None:
+        try:
+            dgram = probe.decode(data)
+        except probe.ProbeCodecError as exc:
+            self.engine._emit(
+                "gw_drop",
+                "warn",
+                f"{self.net.label} 网关收到无法解析的探测报文：{exc}",
+                network=self.net,
+            )
+            return
+        if dgram.ptype == probe.ECHO_REQUEST:
+            self.engine.on_gateway_datagram(self.net, data, dgram, addr)
+        elif dgram.ptype == probe.ECHO_REPLY:
+            self.engine.on_gateway_reply(self.net, data, dgram, addr)
+
+
+class EchoProtocol(asyncio.DatagramProtocol):
+    """Loopback UDP echo sample; answers after its configured delay."""
+
+    def __init__(self, engine: Engine, net: NetworkRuntime, target: EchoTargetRuntime):
+        self.engine = engine
+        self.net = net
+        self.target = target
+
+    def datagram_received(self, data: bytes, addr: tuple) -> None:
+        try:
+            dgram = probe.decode(data)
+        except probe.ProbeCodecError as exc:
+            self.engine._emit(
+                "echo_drop",
+                "warn",
+                f"{self.net.label} {self.target.label} 收到无法解析的报文：{exc}",
+                network=self.net,
+            )
+            return
+        self.engine.on_echo_datagram(self.net, self.target, dgram, addr)
+
+
+class ProbeClientProtocol(asyncio.DatagramProtocol):
+    """Per-network terminal socket that owns outstanding probes."""
+
+    def __init__(self, engine: Engine, net: NetworkRuntime):
+        self.engine = engine
+        self.net = net
+
+    def datagram_received(self, data: bytes, addr: tuple) -> None:
+        try:
+            dgram = probe.decode(data)
+        except probe.ProbeCodecError as exc:
+            self.engine._emit(
+                "probe_late",
+                "discard",
+                f"{self.net.label} 探测终端收到无法解析的报文：{exc}",
+                network=self.net,
+            )
+            return
+        self.engine.on_probe_client_datagram(self.net, dgram, addr)

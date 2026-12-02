@@ -59,6 +59,7 @@ h1 { font-size: 18px; margin: 0; }
     "controls routes"
     "transactions transactions"
     "received received"
+    "probes probes"
     "events events";
 }
 .controls { grid-area: controls; }
@@ -66,6 +67,7 @@ h1 { font-size: 18px; margin: 0; }
 .routes { grid-area: routes; }
 .transactions { grid-area: transactions; }
 .received { grid-area: received; }
+.probes { grid-area: probes; }
 .events { grid-area: events; }
 
 .panel {
@@ -267,11 +269,45 @@ select {
 
 .foot { padding: 0 24px 28px; color: var(--muted); font-size: 12px; }
 
+/* reachability probes */
+.probe-delay-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.probe-delay-row {
+  display: grid; gap: 8px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.probe-delay-row .meta { display: flex; justify-content: space-between; font-size: 12.5px; gap: 8px; }
+.probe-delay-row .meta b { font-weight: 600; }
+.probe-delay-row .val { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.probe-delay-row input[type="range"] { width: 100%; accent-color: var(--accent); }
+.probe-delay-row .apply { justify-self: end; }
+
+.decision { font-size: 12.5px; color: var(--accent); display: block; padding: 8px 11px; background: #10202f; border: 1px solid #2c4f76; border-radius: 8px; }
+.decision.warn { color: var(--timeout); background: #2a150f; border-color: #6a3324; }
+.decision.ok { color: var(--ok); background: #0f2a20; border-color: #1f5c44; }
+
+.probe-table td { vertical-align: top; }
+.pill.gw { color: #ffb9a2; border-color: #6a3324; background: #2a150f; }
+.pill.scope-direct { color: #9be6c4; border-color: #2c5f4a; background: #0f2a20; }
+.pill.scope-cross { color: #f0cf8a; border-color: #5d4a24; background: #241e0f; }
+.path-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; min-width: 240px; }
+.path-list li { font-size: 11.5px; color: var(--muted); display: flex; gap: 6px; align-items: baseline; }
+.path-list li .hop { color: var(--accent); font-family: ui-monospace, Consolas, monospace; font-size: 10.5px; min-width: 88px; }
+.path-list li.hop-timeout .hop, .path-list li.hop-timeout { color: var(--timeout); }
+.path-list li.hop-gw_blocked { color: var(--timeout); }
+.path-list li.hop-gw_blocked .hop { color: var(--timeout); }
+.path-list li.hop-terminal_recv .hop, .path-list li.hop-gateway_back .hop { color: var(--ok); }
+tr.state-gateway_unavailable td:first-child { box-shadow: inset 3px 0 0 var(--timeout); }
+tr.state-success td:first-child { box-shadow: inset 3px 0 0 var(--ok); }
+.marker-tag { font-family: ui-monospace, Consolas, monospace; color: #9be6c4; }
+
 @media (max-width: 1000px) {
   .layout {
     grid-template-columns: 1fr;
     grid-template-areas:
-      "controls" "topo" "routes" "transactions" "received" "events";
+      "controls" "topo" "routes" "transactions" "received" "probes" "events";
   }
   .row { flex-wrap: wrap; }
 }

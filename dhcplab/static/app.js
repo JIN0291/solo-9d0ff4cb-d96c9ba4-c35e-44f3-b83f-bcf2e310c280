@@ -5,7 +5,9 @@ const state = {
   busy: false,
   onlyDiscard: false,
   delayDrafts: new Map(),
+  probeDelayDrafts: new Map(),
   routedFor: null, // network id -> signature of last rendered selects
+  probeSel: { network: "", txn: "", target: "" },
   lastMsg: null,
 };
 
@@ -65,7 +67,28 @@ function render(data) {
   renderRoutes(data);
   renderTransactions(data);
   renderReceived(data);
+  renderProbeForm(data);
+  renderProbeDelays(data);
+  renderProbes(data);
   renderEvents(data);
+}
+
+function probeFlash(text, kind = "") {
+  const el = $("#probe-msg");
+  el.textContent = text;
+  el.className = "form-msg" + (kind ? " " + kind : "");
+  clearTimeout(probeFlash._t);
+  probeFlash._t = setTimeout(() => {
+    el.textContent = "";
+    el.className = "form-msg";
+  }, 6000);
+}
+
+// Reachability: same L2 test the terminal runs with OFFER yiaddr + mask.
+function sameSubnet(ip, yiaddr, mask) {
+  const toInt = (s) => s.split(".").reduce((acc, o) => (acc << 8) + Number(o), 0) >>> 0;
+  const m = toInt(mask);
+  return (toInt(ip) & m) === (toInt(yiaddr) & m);
 }
 
 // ---- network checkboxes (rendered once, preserved selection) -------------
@@ -317,6 +340,228 @@ function renderReceived(data) {
     .join("");
 }
 
+// ---- reachability probe form ---------------------------------------------
+function offeredTxns(data, netId) {
+  return data.transactions
+    .filter((t) => t.network === netId && t.offer)
+    .sort((a, b) => (b.created_ms || 0) - (a.created_ms || 0));
+}
+
+function renderProbeForm(data) {
+  const netSel = $("#probe-network");
+  const txnSel = $("#probe-txn");
+  const tgtSel = $("#probe-target");
+  const timeout = $("#probe-timeout");
+  timeout.max = data.defaults.probe_max_timeout_ms;
+  if (!timeout.value) timeout.value = data.defaults.probe_timeout_ms;
+
+  // Preserve current selections across the 700ms polling re-render.
+  const prevNet = state.probeSel.network || netSel.value || data.networks[0]?.id || "";
+  if (netSel.options.length !== data.networks.length || netSel.dataset.built !== "1") {
+    netSel.dataset.built = "1";
+    netSel.innerHTML = data.networks
+      .map((n) => `<option value="${esc(n.id)}">${esc(n.label)} · ${esc(n.subnet)}</option>`)
+      .join("");
+  }
+  const netId = data.networks.some((n) => n.id === prevNet)
+    ? prevNet
+    : data.networks[0]?.id || "";
+  netSel.value = netId;
+  state.probeSel.network = netId;
+  const net = data.networks.find((n) => n.id === netId);
+
+  const offers = offeredTxns(data, netId);
+  const prevTxn = state.probeSel.txn;
+  txnSel.innerHTML = offers.length
+    ? offers
+        .map(
+          (t) =>
+            `<option value="${esc(t.id)}">${esc(t.id)} · ${esc(t.offer.yiaddr)} / ${esc(
+              t.offer.subnet_mask
+            )} · 网关 ${esc((t.offer.router && t.offer.router[0]) || "无")}</option>`
+        )
+        .join("")
+    : `<option value="">（本网暂无已收到的 OFFER）</option>`;
+  if (offers.some((t) => t.id === prevTxn)) txnSel.value = prevTxn;
+  else txnSel.selectedIndex = 0;
+  state.probeSel.txn = txnSel.value;
+
+  const prevTgt = state.probeSel.target;
+  tgtSel.innerHTML = (net?.targets || [])
+    .map(
+      (t) =>
+        `<option value="${esc(t.id)}">${esc(t.label)} · ${esc(t.test_ip)}（标记 ${esc(
+          t.marker
+        )}）</option>`
+    )
+    .join("");
+  if ((net?.targets || []).some((t) => t.id === prevTgt)) tgtSel.value = prevTgt;
+  else tgtSel.selectedIndex = 0;
+  state.probeSel.target = tgtSel.value;
+
+  updateProbeDecision(data);
+}
+
+function updateProbeDecision(data) {
+  const box = $("#probe-decision");
+  const netId = $("#probe-network").value;
+  const txnId = $("#probe-txn").value;
+  const targetId = $("#probe-target").value;
+  const net = data.networks.find((n) => n.id === netId);
+  const txn = data.transactions.find((t) => t.id === txnId && t.offer);
+  const target = net?.targets.find((t) => t.id === targetId);
+  if (!net || !txn || !target) {
+    box.className = "decision warn";
+    box.textContent = "请先在本网取得一笔 DHCP OFFER，再发起探测。";
+    return;
+  }
+  const offer = txn.offer;
+  const direct = sameSubnet(target.test_ip, offer.yiaddr, offer.subnet_mask);
+  const gw = offer.router && offer.router[0];
+  if (direct) {
+    box.className = "decision ok";
+    box.textContent =
+      `同子网（直连）：${offer.yiaddr} & ${offer.subnet_mask} 与目标 ${target.test_ip} 同网段，` +
+      "二层直连回显样例，不经过网关。";
+  } else {
+    const match = gw === net.gateway_ip;
+    box.className = match ? "decision" : "decision warn";
+    box.textContent =
+      `跨网：目标 ${target.test_ip} 不在 ${offer.yiaddr}/${offer.subnet_mask} 网段。` +
+      (match
+        ? `OFFER 网关 ${gw} = 本网演练网关 ${net.gateway_ip}，由该网关转发探测。`
+        : `OFFER 下发网关 ${gw || "（空）"} ≠ 本网演练网关 ${net.gateway_ip}，网关不会代转 → 网关不可用。`);
+  }
+}
+
+function renderProbeDelays(data) {
+  const box = $("#probe-delay-controls");
+  if (box.dataset.built !== "1") {
+    box.dataset.built = "1";
+    const rows = data.networks.flatMap((n) =>
+      n.targets.map((t) => ({ n, t }))
+    );
+    box.innerHTML = rows
+      .map(
+        ({ n, t }) => `
+        <div class="probe-delay-row" data-net="${esc(n.id)}" data-target="${esc(t.id)}">
+          <div class="meta">
+            <b>${esc(n.label)} · ${esc(t.label)} <span class="muted">${esc(t.test_ip)}</span></b>
+            <span class="val">—</span>
+          </div>
+          <input type="range" min="0" max="${data.defaults.probe_max_delay_ms}" step="20">
+          <button class="apply mini ghost" type="button">应用</button>
+        </div>`
+      )
+      .join("");
+    box.querySelectorAll(".probe-delay-row").forEach((row) => {
+      const range = row.querySelector("input");
+      const val = row.querySelector(".val");
+      const apply = row.querySelector(".apply");
+      const key = `${row.dataset.net}/${row.dataset.target}`;
+      range.addEventListener("input", () => {
+        state.probeDelayDrafts.set(key, Number(range.value));
+        val.textContent = `${range.value} ms（待应用）`;
+      });
+      apply.addEventListener("click", async () => {
+        try {
+          await api("/api/probe/delay", {
+            network: row.dataset.net,
+            target: row.dataset.target,
+            delay_ms: Number(range.value),
+          });
+          state.probeDelayDrafts.delete(key);
+          probeFlash(`已设置回显延迟 ${range.value} ms`, "ok");
+          refresh();
+        } catch (err) {
+          probeFlash(err.message, "err");
+        }
+      });
+    });
+  }
+  box.querySelectorAll(".probe-delay-row").forEach((row) => {
+    const n = data.networks.find((x) => x.id === row.dataset.net);
+    const t = n?.targets.find((x) => x.id === row.dataset.target);
+    if (!t) return;
+    const range = row.querySelector("input");
+    const val = row.querySelector(".val");
+    const key = `${n.id}/${t.id}`;
+    range.max = data.defaults.probe_max_delay_ms;
+    if (!state.probeDelayDrafts.has(key)) {
+      range.value = t.delay_ms;
+      val.textContent = `${t.delay_ms} ms`;
+    } else {
+      val.textContent = `${range.value} ms（待应用）`;
+    }
+  });
+}
+
+const PROBE_STATE_TEXT = {
+  pending: "探测中",
+  success: "成功",
+  timeout: "回显超时",
+  gateway_unavailable: "网关不可用",
+};
+
+function renderProbes(data) {
+  const body = $("#probe-body");
+  $("#probe-count").textContent = data.probes.length;
+  if (!data.probes.length) {
+    body.innerHTML = `<tr><td colspan="8" class="muted">还没有探测。选一笔 OFFER 和一个目标后点“发起探测”。</td></tr>`;
+    return;
+  }
+  body.innerHTML = data.probes
+    .map((p) => {
+      const net = data.networks.find((n) => n.id === p.network);
+      const target = net?.targets.find((t) => t.id === p.target_id);
+      let result;
+      if (p.state === "success") {
+        result = `<span class="pill ok">成功 ${esc(p.latency_ms)}ms</span>
+          <div class="marker-tag">标记 ${esc(p.reply_marker || "")}</div>`;
+      } else if (p.state === "timeout") {
+        result = `<span class="pill timeout">回显超时</span>`;
+      } else if (p.state === "gateway_unavailable") {
+        result = `<span class="pill gw">网关不可用</span>
+          <div class="muted" style="max-width:220px">${esc(p.gateway_reason || "")}</div>`;
+      } else {
+        result = `<span class="pill pending">探测中… 剩 ${p.remaining_ms}ms</span>`;
+      }
+      const scopePill =
+        p.scope === "direct"
+          ? `<span class="pill scope-direct">直连</span>`
+          : `<span class="pill scope-cross">跨网</span>`;
+      const path = (p.path || [])
+        .map(
+          (h) =>
+            `<li class="hop-${esc(h.hop)}"><span class="hop">${esc(h.hop)}</span><span>${esc(
+              h.label
+            )}</span></li>`
+        )
+        .join("");
+      const retry =
+        p.state === "timeout"
+          ? `<button class="mini primary retry-btn" data-probe="${esc(p.id)}">立即重试</button>`
+          : (p.retry_children && p.retry_children.length
+              ? `<span class="muted">已重试 → ${esc(p.retry_children.join(", "))}</span>`
+              : "—");
+      const late = p.late_discards
+        ? `<div class="pill late">迟到丢弃 ${p.late_discards}</div>`
+        : "";
+      return `
+      <tr class="state-${esc(p.state)}">
+        <td>${esc(p.id)}${p.retry_of ? `<br><span class="muted">重试自 ${esc(p.retry_of)}</span>` : ""}</td>
+        <td>${esc(p.network_label)}</td>
+        <td class="xid">${esc(p.offer_ip)}<br><span class="muted">/ ${esc(p.subnet_mask)}</span><div class="muted">网关 ${esc(p.offer_gateway || "无")}</div></td>
+        <td>${esc(p.target_label)}<br><span class="muted">${esc(p.target_ip)}</span></td>
+        <td>${scopePill}</td>
+        <td>${result}${late}</td>
+        <td><ul class="path-list">${path}</ul></td>
+        <td>${retry}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
 // ---- events --------------------------------------------------------------
 function renderEvents(data) {
   const list = $("#events");
@@ -407,6 +652,54 @@ $("#reset-btn").addEventListener("click", async () => {
 $("#only-discard").addEventListener("change", (ev) => {
   state.onlyDiscard = ev.target.checked;
   if (state.data) renderEvents(state.data);
+});
+
+// ---- reachability probe actions ------------------------------------------
+["#probe-network", "#probe-txn", "#probe-target"].forEach((sel) => {
+  $(sel).addEventListener("change", () => {
+    state.probeSel.network = $("#probe-network").value;
+    state.probeSel.txn = $("#probe-txn").value;
+    state.probeSel.target = $("#probe-target").value;
+    if (state.data) updateProbeDecision(state.data);
+  });
+});
+
+$("#probe-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const payload = {
+    network: $("#probe-network").value,
+    txn: $("#probe-txn").value,
+    target: $("#probe-target").value,
+    timeout_ms: Number($("#probe-timeout").value) || 800,
+  };
+  if (!payload.txn) {
+    probeFlash("请先选择一笔已收到的 OFFER", "err");
+    return;
+  }
+  $("#probe-send").disabled = true;
+  try {
+    const r = await api("/api/probe", payload);
+    probeFlash(`已发起探测 ${r.probe}（${r.state === "gateway_unavailable" ? "网关不可用" : "进行中"}）`, "ok");
+    refresh();
+  } catch (err) {
+    probeFlash(err.message, "err");
+  } finally {
+    $("#probe-send").disabled = false;
+  }
+});
+
+$("#probe-body").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest(".retry-btn");
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    const r = await api("/api/probe/retry", { probe: btn.dataset.probe });
+    probeFlash(`已立即重试：新探测 ${r.probe}（旧笔迟到回显将被丢弃）`, "ok");
+    refresh();
+  } catch (err) {
+    probeFlash(err.message, "err");
+    btn.disabled = false;
+  }
 });
 
 refresh();

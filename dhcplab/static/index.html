@@ -112,6 +112,57 @@
     <div id="received" class="received-grid"></div>
   </section>
 
+  <section class="panel probes">
+    <div class="panel-head">
+      <h2>连通性探测（回环 UDP 回显）</h2>
+      <span id="probe-count" class="badge">0</span>
+    </div>
+    <form id="probe-form" class="form">
+      <div class="row">
+        <label class="field">
+          <span>选择网络</span>
+          <select name="network" id="probe-network"></select>
+        </label>
+        <label class="field">
+          <span>选一笔已收到的 DHCP OFFER</span>
+          <select name="txn" id="probe-txn"></select>
+        </label>
+        <label class="field">
+          <span>测试目标</span>
+          <select name="target" id="probe-target"></select>
+        </label>
+        <label class="field narrow">
+          <span>超时 (ms)</span>
+          <input name="timeout_ms" id="probe-timeout" type="number" min="100" max="10000" step="100" value="800">
+        </label>
+      </div>
+      <div class="field">
+        <span id="probe-decision" class="decision">先用应答地址与掩码判断直连还是跨网</span>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary" id="probe-send">发起探测</button>
+        <span id="probe-msg" class="form-msg"></span>
+      </div>
+    </form>
+
+    <div class="divider"></div>
+    <h2>回显延迟（按样例调整，慢笔不拖累其他探测）</h2>
+    <div id="probe-delay-controls" class="probe-delay-grid"></div>
+
+    <div class="divider"></div>
+    <div class="table-scroll">
+      <table class="probe-table">
+        <thead>
+          <tr>
+            <th>#</th><th>网络</th><th>OFFER 地址 / 掩码</th><th>目标</th>
+            <th>判定</th><th>结果</th><th>路径</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="probe-body"></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="panel events">
     <div class="panel-head">
       <h2>事件流</h2>

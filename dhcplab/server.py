@@ -96,6 +96,9 @@ class Handler(BaseHTTPRequestHandler):
             "/api/request": self.engine.submit_request,
             "/api/switch": self.engine.switch_route,
             "/api/delay": self.engine.set_delay,
+            "/api/probe": self.engine.submit_probe,
+            "/api/probe/retry": self.engine.retry_probe,
+            "/api/probe/delay": self.engine.set_probe_delay,
             "/api/reset": lambda _payload: self.engine.reset(),
         }
         handler = routes.get(path)
@@ -158,6 +161,18 @@ def serve(config_path: str, host: str, port: int) -> None:
             f"  {net.label}: 中转 {net.relay_endpoint} / 终端 {net.client_endpoint} → {upstream.label}",
             flush=True,
         )
+        assert net.gateway is not None
+        print(
+            f"    探测网关 {net.gateway.gateway_ip} 于 {net.gateway.endpoint}，"
+            f"探测终端 {net.client_host}:{net.probe_port}",
+            flush=True,
+        )
+        for target in net.targets.values():
+            print(
+                f"    回显样例 {target.id}：{target.test_ip} 于 {target.endpoint}"
+                f"（标记 {target.marker}，延迟 {target.delay_ms}ms）",
+                flush=True,
+            )
     for server in engine.upstreams.values():
         print(f"  {server.label}: UDP {server.endpoint}，scope {sorted(server.scopes)}", flush=True)
 

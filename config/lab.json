@@ -4,14 +4,17 @@
     "max_timeout_ms": 20000,
     "max_delay_ms": 10000,
     "default_client_id": "lab-client-01",
-    "default_mac": "02:00:00:00:00:01"
+    "default_mac": "02:00:00:00:00:01",
+    "probe_default_timeout_ms": 800,
+    "probe_max_timeout_ms": 10000,
+    "probe_max_delay_ms": 5000
   },
   "upstreams": [
     {
       "id": "A",
       "label": "服务端 A",
       "listen_host": "127.0.0.1",
-      "listen_port": 0,
+      "listen_port": 18061,
       "server_ip": "10.0.10.10",
       "delay_ms": 400,
       "scopes": {
@@ -35,7 +38,7 @@
       "id": "B",
       "label": "候选服务端 B",
       "listen_host": "127.0.0.1",
-      "listen_port": 0,
+      "listen_port": 18062,
       "server_ip": "10.0.20.20",
       "delay_ms": 400,
       "scopes": {
@@ -54,6 +57,30 @@
           "renewal_time": 300
         }
       }
+    },
+    {
+      "id": "C",
+      "label": "网关配置错误的服务端 C",
+      "listen_host": "127.0.0.1",
+      "listen_port": 18063,
+      "server_ip": "10.0.30.30",
+      "delay_ms": 400,
+      "scopes": {
+        "LAN1": {
+          "pool": "10.0.1.40-10.0.1.49",
+          "router": ["10.0.1.1"],
+          "dns": ["10.0.1.2"],
+          "lease_time": 600,
+          "renewal_time": 300
+        },
+        "LAN2": {
+          "pool": "10.0.2.40-10.0.2.49",
+          "router": ["10.0.2.1"],
+          "dns": ["10.0.2.2"],
+          "lease_time": 600,
+          "renewal_time": 300
+        }
+      }
     }
   ],
   "networks": [
@@ -62,20 +89,66 @@
       "label": "隔离网一",
       "subnet": "10.0.1.0/24",
       "relay_ip": "10.0.1.1",
+      "gateway_ip": "10.0.1.254",
       "listen_host": "127.0.0.1",
-      "listen_port": 0,
+      "listen_port": 18101,
+      "gateway_port": 18111,
+      "probe_port": 18121,
       "client_host": "127.0.0.1",
-      "upstream": "A"
+      "upstream": "A",
+      "targets": [
+        {
+          "id": "direct",
+          "label": "本网直连回环",
+          "kind": "direct",
+          "test_ip": "10.0.1.100",
+          "listen_port": 18201,
+          "marker": "LAN1-DIRECT",
+          "delay_ms": 60
+        },
+        {
+          "id": "remote",
+          "label": "远端回环（经网关）",
+          "kind": "remote",
+          "test_ip": "192.0.2.10",
+          "listen_port": 18211,
+          "marker": "LAN1-REMOTE",
+          "delay_ms": 120
+        }
+      ]
     },
     {
       "id": "LAN2",
       "label": "隔离网二",
       "subnet": "10.0.2.0/24",
       "relay_ip": "10.0.2.1",
+      "gateway_ip": "10.0.2.254",
       "listen_host": "127.0.0.1",
-      "listen_port": 0,
+      "listen_port": 18102,
+      "gateway_port": 18112,
+      "probe_port": 18122,
       "client_host": "127.0.0.1",
-      "upstream": "B"
+      "upstream": "B",
+      "targets": [
+        {
+          "id": "direct",
+          "label": "本网直连回环",
+          "kind": "direct",
+          "test_ip": "10.0.2.100",
+          "listen_port": 18202,
+          "marker": "LAN2-DIRECT",
+          "delay_ms": 60
+        },
+        {
+          "id": "remote",
+          "label": "远端回环（经网关）",
+          "kind": "remote",
+          "test_ip": "192.0.2.10",
+          "listen_port": 18212,
+          "marker": "LAN2-REMOTE",
+          "delay_ms": 120
+        }
+      ]
     }
   ]
 }
